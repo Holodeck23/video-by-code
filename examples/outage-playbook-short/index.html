@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>When the Systems Go Dark — Outage Playbook</title>
+  <style>
+    html, body { margin: 0; background: #1a232b; display: grid; place-items: center; min-height: 100vh; }
+    canvas { display: block; max-width: 100vw; max-height: 100vh; }
+  </style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script src="../../lib/harness.js"></script>
+<script src="../../lib/sound.js"></script>
+<script src="./timing.js"></script>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1080, HGT = 1920;
+  const ctx = document.getElementById('c').getContext('2d');
+  const T = window.TIMING;
+  const CUE = T.cues;
+
+  window.DURATION = T.duration;
+  window.FPS = 30;
+
+  const P = H.prog;
+  const E = H.ease;
+
+  const FONT_STACK = '"SF Pro Rounded", "Avenir Next", "Helvetica Neue", Arial, sans-serif';
+  const PAL = {
+    ink: '#1A232B',
+    inkSoft: '#2E3A44',
+    cream: '#FDF7E7',
+    creamDim: '#F4EBD3',
+    yellow: '#F5CC44',
+    pink: '#F7AFCB',
+    mint: '#CBEAD7',
+    red: '#C93B2B',
+    orangeTop: '#C8551E',
+    orangeMid: '#DE7A1F',
+    orangeBot: '#EFA52E',
+  };
+
+  function fontSpec(weight, px) {
+    return `${weight} ${px}px ${FONT_STACK}`;
+  }
+
+  // Static background plate cached once (gradient + subtle paper texture + warm vignette)
+  const bgCanvas = H.offscreen('outage-bg-v1', W, HGT, (g) => {
+    const grad = g.createLinearGradient(0, 0, 0, HGT);
+    grad.addColorStop(0, PAL.orangeTop);
+    grad.addColorStop(0.52, PAL.orangeMid);
+    grad.addColorStop(1, PAL.orangeBot);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, W, HGT);
+
+    // Deterministic fine tactile grain via H.rng
+    const r = H.rng('outage-grain-42');
+    g.fillStyle = 'rgba(26,35,43,0.032)';
+    for (let i = 0; i < 6500; i++) {
+      const x = r() * W, y = r() * HGT, s = 1 + r() * 2;
+      g.fillRect(x, y, s, s);
+    }
+    g.fillStyle = 'rgba(255,248,230,0.04)';
+    for (let i = 0; i < 3500; i++) {
+      const x = r() * W, y = r() * HGT, s = 1 + r() * 1.8;
+      g.fillRect(x, y, s, s);
+    }
+
+    // Subtle top/bottom vignette for depth
+    const vig = g.createRadialGradient(W * 0.5, HGT * 0.45, 280, W * 0.5, HGT * 0.5, 1180);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(54,18,4,0.22)');
+    g.fillStyle = vig;
+    g.fillRect(0, 0, W, HGT);
+  });
+
+  function wrapLines(text, maxW, font) {
+    ctx.font = font;
+    const words = text.split(' ');
+    const lines = [];
+    let cur = '';
+    for (const w of words) {
+      const test = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(test).width <= maxW) {
+        cur = test;
+      } else {
+        if (cur) lines.push(cur);
+        cur = w;
+      }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function drawPill(x, y, label, fill, angleDeg = -2.2, alpha = 1) {
+    if (alpha <= 0.005) return;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.font = fontSpec(800, 27);
+    const padX = 28, h = 54;
+    const tw = ctx.measureText(label).width;
+    const w = tw + padX * 2;
+    ctx.translate(x + w / 2, y + h / 2);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.fillStyle = PAL.ink;
+    ctx.beginPath();
+    ctx.roundRect(-w / 2 + 4, -h / 2 + 5, w, h, h / 2);
+    ctx.fill();
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -h / 2, w, h, h / 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = PAL.ink;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, 1);
+    ctx.restore();
+  }
+
+  function drawCard(x, y, w, h, slideU = 1, alpha = 1) {
+    if (alpha <= 0.005) return;
+    const dy = (1 - slideU) * 56;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.translate(0, dy);
+    // Offset hard shadow
+    ctx.fillStyle = PAL.ink;
+    ctx.beginPath();
+    ctx.roundRect(x + 12, y + 14, w, h, 34);
+    ctx.fill();
+    // Cream card body + bold ink border
+    ctx.fillStyle = PAL.cream;
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 34);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawHighlight(x, y, w, h, fill, u, padX = 14, padY = 6) {
+    if (u <= 0.005) return;
+    ctx.save();
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.roundRect(x - padX, y - padY, (w + padX * 2) * E.outCubic(u), h + padY * 2, 14);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawCheckbox(x, y, size, checkU, tint = PAL.yellow) {
+    ctx.save();
+    // Box fill subtly changes when checked
+    ctx.fillStyle = checkU > 0 ? tint : '#FFFFFF';
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(x, y, size, size, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    if (checkU > 0) {
+      const p0 = [x + size * 0.22, y + size * 0.53];
+      const p1 = [x + size * 0.43, y + size * 0.74];
+      const p2 = [x + size * 0.80, y + size * 0.27];
+      const u = E.outCubic(checkU);
+      ctx.strokeStyle = PAL.ink;
+      ctx.lineWidth = 5.5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(p0[0], p0[1]);
+      if (u < 0.42) {
+        const s = u / 0.42;
+        ctx.lineTo(H.lerp(p0[0], p1[0], s), H.lerp(p0[1], p1[1], s));
+      } else {
+        ctx.lineTo(p1[0], p1[1]);
+        const s = (u - 0.42) / 0.58;
+        ctx.lineTo(H.lerp(p1[0], p2[0], s), H.lerp(p1[1], p2[1], s));
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawHeadline(lines, yStart, px = 92, lineH = 98, highlightCfg = null, enterU = 1) {
+    ctx.save();
+    const dy = (1 - enterU) * 28;
+    ctx.translate(0, dy);
+    ctx.font = fontSpec(900, px);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    lines.forEach((line, idx) => {
+      const y = yStart + idx * lineH;
+      if (highlightCfg && highlightCfg.line === idx) {
+        const pre = line.slice(0, highlightCfg.startChar);
+        const target = line.slice(highlightCfg.startChar, highlightCfg.endChar);
+        const preW = ctx.measureText(pre).width;
+        const targetW = ctx.measureText(target).width;
+        drawHighlight(80 + preW, y - px * 0.84, targetW, px * 0.96, highlightCfg.color, highlightCfg.u, 14, 6);
+      }
+      ctx.fillStyle = PAL.ink;
+      ctx.fillText(line, 80, y);
+    });
+    ctx.restore();
+  }
+
+  function drawChecklistScene(t, cfg) {
+    const enter = E.outCubic(P(t, cfg.start, cfg.start + 0.45));
+    const exit = 1 - P(t, cfg.end - 0.25, cfg.end);
+    const alpha = Math.min(enter, exit);
+    if (alpha <= 0.005) return;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    drawPill(80, 190, cfg.pill, cfg.pillColor, -2.2, E.outBack(P(t, cfg.start, cfg.start + 0.35)));
+    drawHeadline(cfg.headline, 336, cfg.headlinePx || 88, 94, cfg.hl ? { ...cfg.hl, u: P(t, cfg.hl.at, cfg.hl.at + 0.35) } : null, enter);
+
+    const cardX = 76, cardY = 496, cardW = 928, cardH = cfg.cardH || 890;
+    drawCard(cardX, cardY, cardW, cardH, enter, 1);
+
+    const dy = (1 - enter) * 56;
+    ctx.translate(0, dy);
+
+    const n = cfg.items.length;
+    const topPad = n === 5 ? 36 : 48;
+    const botPad = n === 5 ? 36 : 48;
+    const rowH = (cardH - topPad - botPad) / n;
+
+    cfg.items.forEach((item, idx) => {
+      const ry = cardY + topPad + idx * rowH;
+      const checkU = P(t, item.at, item.at + 0.28);
+      const nextAt = idx + 1 < n ? cfg.items[idx + 1].at : cfg.end;
+      const isCurrent = t >= item.at - 0.12 && t < nextAt - 0.05;
+
+      if (isCurrent) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(245, 204, 68, 0.20)';
+        ctx.beginPath();
+        ctx.roundRect(cardX + 24, ry - 10, cardW - 48, rowH - 12, 20);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      const boxSize = n === 5 ? 38 : 44;
+      const boxX = cardX + 46;
+      const boxY = ry + (n === 5 ? 14 : 18);
+      drawCheckbox(boxX, boxY, boxSize, checkU, cfg.pillColor);
+
+      const textX = boxX + boxSize + 28;
+      const maxTextW = cardX + cardW - 48 - textX;
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = PAL.ink;
+      const titlePx = n === 5 ? 36 : 42;
+      ctx.font = fontSpec(800, titlePx);
+      ctx.fillText(item.title, textX, ry + (n === 5 ? 44 : 52));
+
+      const bodyPx = n === 5 ? 27 : 31;
+      const bodyFont = fontSpec(500, bodyPx);
+      const bodyLines = wrapLines(item.body, maxTextW, bodyFont);
+      ctx.font = bodyFont;
+      ctx.fillStyle = PAL.inkSoft;
+      bodyLines.forEach((ln, li) => {
+        ctx.fillText(ln, textX, ry + (n === 5 ? 84 : 98) + li * (bodyPx + 10));
+      });
+
+      // Optional ENTERED rubber stamp on Scene 3 row 2 (clean bottom-right corner of row)
+      if (item.stampAt != null && t >= item.stampAt) {
+        const su = E.outBack(P(t, item.stampAt, item.stampAt + 0.22));
+        ctx.save();
+        ctx.translate(cardX + cardW - 146, ry + 176);
+        ctx.rotate(-0.12);
+        ctx.scale(1.35 - 0.35 * su, 1.35 - 0.35 * su);
+        ctx.globalAlpha *= Math.min(1, su * 1.4);
+        ctx.fillStyle = 'rgba(201,59,43,0.10)';
+        ctx.strokeStyle = PAL.red;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.roundRect(-84, -26, 168, 52, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = PAL.red;
+        ctx.font = fontSpec(900, 26);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('ENTERED', 0, 2);
+        ctx.restore();
+      }
+    });
+
+    ctx.restore();
+  }
+
+  function drawScene0(t) {
+    const start = CUE.scene0, end = CUE.scene1;
+    if (t < start || t >= end + 0.05) return;
+    const enter = E.outCubic(P(t, 0, 0.45));
+    const exit = 1 - P(t, end - 0.25, end);
+    const alpha = Math.min(enter, exit);
+    if (alpha <= 0.005) return;
+
+    // Subtle dark power-flicker beat right on "go dark" (~0.7..1.4s)
+    const flicker = (t > 0.72 && t < 1.35)
+      ? 0.78 + 0.22 * Math.abs(Math.sin((t - 0.72) * 26))
+      : 1;
+
+    ctx.save();
+    ctx.globalAlpha = alpha * flicker;
+
+    drawPill(80, 190, 'OMG...DM ME · OUTAGE PLAYBOOK', PAL.yellow, -2.2, E.outBack(P(t, 0, 0.35)));
+    drawHeadline(['WHEN THE', 'SYSTEMS GO', 'DARK.'], 336, 94, 98, null, enter);
+
+    const cardX = 76, cardY = 602, cardW = 928, cardH = 470;
+    const cardIn = E.outBack(P(t, 0.25, 0.75));
+    drawCard(cardX, cardY, cardW, cardH, cardIn, 1);
+
+    const dy = (1 - cardIn) * 56;
+    ctx.save();
+    ctx.translate(0, dy);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.font = fontSpec(600, 42);
+    ctx.fillStyle = PAL.inkSoft;
+    ctx.fillText('A one-page playbook for small', cardX + 52, cardY + 115);
+    ctx.fillText('businesses and nonprofits.', cardX + 52, cardY + 172);
+
+    const lineY = cardY + 286;
+    ctx.font = fontSpec(800, 48);
+    const pre = 'Keep it in a ';
+    const hlWord = 'binder';
+    const post = ', not the cloud.';
+    const preW = ctx.measureText(pre).width;
+    const hlW = ctx.measureText(hlWord).width;
+
+    const binderU = P(t, CUE.binderWord - 0.05, CUE.binderWord + 0.35);
+    drawHighlight(cardX + 52 + preW, lineY - 46, hlW, 56, PAL.pink, binderU, 12, 6);
+
+    ctx.fillStyle = PAL.ink;
+    ctx.fillText(pre + hlWord + post, cardX + 52, lineY);
+
+    ctx.font = fontSpec(700, 32);
+    ctx.fillStyle = PAL.inkSoft;
+    ctx.fillText('3 phases · 15 minutes to full recovery.', cardX + 52, cardY + 392);
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawScene5(t) {
+    const start = CUE.scene5, end = T.duration;
+    if (t < start - 0.1) return;
+    const enter = E.outCubic(P(t, start, start + 0.45));
+    if (enter <= 0.005) return;
+
+    ctx.save();
+    ctx.globalAlpha = enter;
+
+    drawPill(80, 190, 'OMG...DM ME', PAL.yellow, -2.2, E.outBack(P(t, start, start + 0.35)));
+
+    const madeU = P(t, CUE.madeEarlier - 0.05, CUE.madeEarlier + 0.35);
+    const lines = ['CALM IS A PLAN', 'YOU MADE', 'EARLIER.'];
+    ctx.save();
+    ctx.translate(0, (1 - enter) * 28);
+    ctx.font = fontSpec(900, 88);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    lines.forEach((ln, idx) => {
+      const y = 336 + idx * 94;
+      if (idx === 1) {
+        const preW = ctx.measureText('YOU ').width;
+        const w = ctx.measureText('MADE').width;
+        drawHighlight(80 + preW, y - 74, w, 84, PAL.pink, madeU, 12, 6);
+      } else if (idx === 2) {
+        const w = ctx.measureText('EARLIER.').width;
+        drawHighlight(80, y - 74, w, 84, PAL.pink, Math.max(0, (madeU - 0.25) / 0.75), 12, 6);
+      }
+      ctx.fillStyle = PAL.ink;
+      ctx.fillText(ln, 80, y);
+    });
+    ctx.restore();
+
+    const cardX = 76, cardY = 602, cardW = 928, cardH = 440;
+    drawCard(cardX, cardY, cardW, cardH, enter, 1);
+
+    const dy = (1 - enter) * 56;
+    ctx.save();
+    ctx.translate(0, dy);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const bodyFont = fontSpec(700, 40);
+    const bodyLines = wrapLines(
+      'Print the playbook. Fill in the contacts. Put it in the binder before the lights flicker.',
+      cardW - 104,
+      bodyFont
+    );
+    ctx.font = bodyFont;
+    ctx.fillStyle = PAL.ink;
+    bodyLines.forEach((ln, idx) => {
+      ctx.fillText(ln, cardX + 52, cardY + 120 + idx * 58);
+    });
+
+    ctx.font = fontSpec(800, 32);
+    ctx.fillStyle = PAL.orangeTop;
+    ctx.fillText('Save this · Share with whoever opens up.', cardX + 52, cardY + 372);
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  function drawProgressBar(t) {
+    const segStarts = [CUE.scene0, CUE.scene1, CUE.scene2, CUE.scene3, CUE.scene4, CUE.scene5, T.duration];
+    const totalW = 928, gap = 12;
+    const segW = (totalW - gap * 5) / 6;
+    const x0 = 76, y0 = 128, h = 10;
+
+    for (let i = 0; i < 6; i++) {
+      const sx = x0 + i * (segW + gap);
+      const u = P(t, segStarts[i], segStarts[i + 1]);
+      ctx.fillStyle = 'rgba(26,35,43,0.22)';
+      ctx.beginPath();
+      ctx.roundRect(sx, y0, segW, h, 5);
+      ctx.fill();
+      if (u > 0) {
+        ctx.fillStyle = PAL.cream;
+        ctx.beginPath();
+        ctx.roundRect(sx, y0, Math.max(10, segW * u), h, 5);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawCaptions(t) {
+    // Active phrase at t
+    let active = null;
+    for (const ph of T.phrases) {
+      if (t >= ph.start - 0.08 && t <= ph.holdEnd) {
+        active = ph;
+        break;
+      }
+    }
+    if (!active) return;
+
+    const font = fontSpec(800, 38);
+    ctx.font = font;
+    const maxW = 860;
+    // Wrap words into 1 or 2 lines preserving word timing
+    const lines = [];
+    let cur = [];
+    let curW = 0;
+    const spaceW = ctx.measureText(' ').width;
+    for (const w of active.words) {
+      const ww = ctx.measureText(w.w).width;
+      const nextW = cur.length ? curW + spaceW + ww : ww;
+      if (nextW <= maxW || cur.length === 0) {
+        cur.push({ ...w, width: ww });
+        curW = nextW;
+      } else {
+        lines.push({ words: cur, width: curW });
+        cur = [{ ...w, width: ww }];
+        curW = ww;
+      }
+    }
+    if (cur.length) lines.push({ words: cur, width: curW });
+
+    const boxW = Math.min(928, Math.max(...lines.map(l => l.width)) + 72);
+    const lineH = 50;
+    const boxH = lines.length * lineH + 40;
+    const boxX = (W - boxW) / 2;
+    const boxY = 1525 - boxH / 2;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(26, 35, 43, 0.92)';
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = font;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    lines.forEach((ln, li) => {
+      let cx = (W - ln.width) / 2;
+      const cy = boxY + 56 + li * lineH;
+      for (const w of ln.words) {
+        const isCurrent = t >= w.start - 0.03 && t <= w.end + 0.08;
+        const isSpoken = t > w.end + 0.08;
+        ctx.fillStyle = isCurrent ? PAL.yellow : (isSpoken ? PAL.cream : '#B7C3CC');
+        ctx.fillText(w.w, cx, cy);
+        cx += w.width + spaceW;
+      }
+    });
+    ctx.restore();
+  }
+
+  function drawBunnyBadge(cx, cy, r) {
+    ctx.save();
+    ctx.fillStyle = '#F7C948';
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Minimalist bunny ears + glasses mark
+    ctx.fillStyle = PAL.cream;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(cx - 10, cy - 16, 6, 14, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(cx + 10, cy - 16, 6, 14, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Head
+    ctx.beginPath();
+    ctx.arc(cx, cy + 7, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Glasses
+    ctx.fillStyle = '#4B7B8C';
+    ctx.beginPath();
+    ctx.arc(cx - 6, cy + 7, 5.5, 0, Math.PI * 2);
+    ctx.arc(cx + 6, cy + 7, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawFooter(t) {
+    const y = 1750;
+    drawBunnyBadge(118, y, 40);
+
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = PAL.ink;
+    ctx.font = fontSpec(800, 33);
+    ctx.fillText('omg...DM Me', 180, y - 4);
+
+    ctx.font = fontSpec(700, 23);
+    ctx.fillStyle = 'rgba(26, 35, 43, 0.85)';
+    ctx.fillText('SUNGURA COLLABORATIVE · OUTAGE PLAYBOOK', 180, y + 29);
+
+    // Right arrow (becomes checkmark in Scene 5)
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (t >= CUE.scene5) {
+      ctx.beginPath();
+      ctx.moveTo(950, y + 2);
+      ctx.lineTo(964, y + 16);
+      ctx.lineTo(990, y - 14);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(942, y);
+      ctx.lineTo(992, y);
+      ctx.moveTo(975, y - 14);
+      ctx.lineTo(992, y);
+      ctx.lineTo(975, y + 14);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  const SCENES = [
+    {
+      start: CUE.scene1,
+      end: CUE.scene2,
+      pill: 'PHASE 1 · FIRST 15 MINUTES',
+      pillColor: PAL.pink,
+      headline: ['IMMEDIATE', 'TRIAGE.'],
+      cardH: 850,
+      items: [
+        { at: CUE.p1_1, title: 'Confirm the scope.', body: 'Local (office Wi-Fi, power) or external (cloud vendor, payments, ISP)? Check on cellular.' },
+        { at: CUE.p1_2, title: 'Switch to backup comms.', body: 'Move the team to your pre-set backup channel, like group SMS or Signal.' },
+        { at: CUE.p1_3, title: 'Assign one status checker.', body: 'One person checks vendor status pages every 30 minutes. Everyone else keeps working.' },
+      ],
+    },
+    {
+      start: CUE.scene2,
+      end: CUE.scene3,
+      pill: 'PHASE 2 · HOURS 1–24',
+      pillColor: PAL.yellow,
+      headline: ['KEEP THE DOORS', 'OPEN.'],
+      cardH: 850,
+      items: [
+        { at: CUE.p2_1, title: 'Payments.', body: 'Backup cellular card reader on another carrier, or paper receipt books for cash and checks.' },
+        { at: CUE.p2_2, title: 'Clients & donors.', body: 'Printed intake forms, sign-in sheets, and spreadsheets saved locally, not a synced folder.' },
+        { at: CUE.p2_3, title: 'Public messaging.', body: 'A brief, calm update on whatever still works: social, voicemail, or a sign on the door.' },
+      ],
+    },
+    {
+      start: CUE.scene3,
+      end: CUE.scene4,
+      pill: 'PHASE 3 · AFTER',
+      pillColor: PAL.mint,
+      headline: ['RECOVER &', 'RECONCILE.'],
+      cardH: 850,
+      items: [
+        { at: CUE.p3_1, title: 'Verify before reconnecting.', body: 'Wait for official word from IT or the vendor before logging back in.' },
+        { at: CUE.p3_2, title: 'Batch-enter paper records.', body: 'Type them into your systems, then mark each sheet “ENTERED” with initials and date.', stampAt: CUE.enteredWord },
+        { at: CUE.p3_3, title: 'Hold a 15-minute debrief.', body: 'Name one friction point. Update the sheet.' },
+      ],
+    },
+    {
+      start: CUE.scene4,
+      end: CUE.scene5,
+      pill: 'BEFORE YOU NEED IT',
+      pillColor: PAL.pink,
+      headline: ['WRITE THESE DOWN.', 'ON PAPER.'],
+      headlinePx: 80,
+      hl: { line: 1, startChar: 0, endChar: 9, color: PAL.mint, at: CUE.scene4 + 0.3 },
+      cardH: 890,
+      items: [
+        { at: CUE.c1, title: 'Internal lead & backup', body: 'Name and cell.' },
+        { at: CUE.c2, title: 'IT support / MSP', body: 'Name and 24/7 phone.' },
+        { at: CUE.c3, title: 'ISP & telecom', body: 'Provider, account #, phone.' },
+        { at: CUE.c4, title: 'Bank & payment processor', body: 'Name, merchant ID, support phone.' },
+        { at: CUE.c5, title: 'Property & insurance', body: 'Name and emergency line.' },
+      ],
+    },
+  ];
+
+  window.__renderFrame = (t) => {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.drawImage(bgCanvas, 0, 0);
+
+    drawProgressBar(t);
+    drawScene0(t);
+    for (const sc of SCENES) {
+      if (t >= sc.start - 0.1 && t <= sc.end + 0.05) {
+        drawChecklistScene(t, sc);
+      }
+    }
+    drawScene5(t);
+    drawCaptions(t);
+    drawFooter(t);
+  };
+
+  window.__ready = document.fonts.ready;
+
+  window.scoreSound = (k) => {
+    k.play('pop', 0.25, { gain: 0.25 });
+    k.play('pop', CUE.binderWord, { gain: 0.30 });
+
+    [CUE.scene1, CUE.scene2, CUE.scene3, CUE.scene4, CUE.scene5].forEach((ts) => {
+      k.play('paper', ts, { gain: 0.32 });
+    });
+
+    k.minor(() => {
+      [
+        CUE.p1_1, CUE.p1_2, CUE.p1_3,
+        CUE.p2_1, CUE.p2_2, CUE.p2_3,
+        CUE.p3_1, CUE.p3_2, CUE.p3_3,
+        CUE.c1, CUE.c2, CUE.c3, CUE.c4, CUE.c5,
+      ].forEach((ts) => {
+        k.play('tick', ts, { gain: 0.26 });
+      });
+    });
+
+    k.play('stamp', CUE.enteredWord, { gain: 0.35 });
+    k.play('pop', CUE.madeEarlier, { gain: 0.26 });
+    k.play('success', CUE.scene5 + 0.15, { gain: 0.28 });
+  };
+})();
+</script>
+<script src="../../lib/player.js"></script>
+</body>
+</html>
